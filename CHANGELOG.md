@@ -4,6 +4,94 @@
 
 ## [Unreleased]
 
+## [0.3.41] - 2026-12-16
+
+### 安全修复（沙箱逃逸，强烈建议升级）
+
+修复一条可从任务沙箱逃逸到宿主机 root 的完整利用链：agent 经控制面进程内的交互 shell 拿到控制面容器 root，再利用 docker-socket-proxy 的符号链接挂载绕过与任意 GID exec，最终创建特权容器控制宿主机。
+
+- **控制面不再给 agent 本地 shell**：Docker 沙箱模式下不再注入在控制面进程内执行的 `shell_open` / `shell_send` 等交互 shell 工具，并通过会话级 `DisallowedTools` 禁用 SDK 自动注入的 `Monitor`（该策略在 bypass 模式之前生效）。
+- **docker-socket-proxy 挂载校验解析符号链接**：bind 源在 `ARTEX_HOST_DATA_DIR` 下逐级 `Lstat`，拒绝符号链接、不存在的路径与类型不符的文件；`docker-socket-proxy` 需只读挂载数据目录（compose 已配置，并授予只读遍历能力 `DAC_READ_SEARCH`）。
+- **docker-socket-proxy 只放行固定沙箱用户**：容器创建与 exec 仅允许 `ARTEX_SANDBOX_USER`（默认 `1000:1000`），不再接受任意非零 uid/gid（例如借用宿主机 docker 组 GID）。
+- **文件工具改为内核级目录约束**：沙箱 / 任务工作区的 Read、Write、Edit、MultiEdit、LS、Glob、Grep 全部经 `os.Root` 执行，沙箱预置或竞态替换的符号链接无法让控制面读写工作区之外的文件（此前 `Grep` 可经符号链接读出 `jwt.key`）。附件复制与附件读取同样改为 `os.Root`。
+- **控制面直连出站执行 SSRF 策略**：WebFetch（无代理或代理失败后的直连回退）与未配置代理的自定义 HTTP 工具，逐连接按录制代理的 SSRF 规则校验解析后的 IP，覆盖重定向与 DNS rebinding。
+- **子进程不再继承基础设施凭据**：本地 Bash、本地 MCP stdio、自定义命令工具的子进程环境中移除 `ARTEX_PG_DSN`、`ARTEX_DOCKER_PROXY_TOKEN`、`ARTEX_GATEWAY_TOKEN`、`POSTGRES_PASSWORD`、`ARTEX_PG_APP_PASSWORD`。
+
+### 纵深防御（部署变更）
+
+- **控制面容器以非 root 运行**：`artex` 服务以 `ARTEX_RUN_AS`（默认 `1000:1000`，须与 `ARTEX_SANDBOX_USER` 一致）运行，并启用 `cap_drop: ALL` 与 `no-new-privileges`；新增一次性服务 `artex-perms` 在启动前把 `./data` 与 `./skills` 的属主迁移到该用户（数据目录仅在属主变化时整体迁移一次）。镜像内 `/app` 归 `1000:1000`，页面「一键更新」仍可使用。
+- **Postgres 应用账号改为非超级用户**：新增一次性服务 `postgres-roles` 创建非超级用户 `ARTEX_PG_APP_USER`（默认 `artex_app`），并把 public 下的表、序列、视图、函数与类型属主转给它；控制面只拿该账号的 DSN，超级用户口令不再进入控制面容器。快照备份的 `pg_dump` 改为 `--no-owner --no-privileges`。
+
+### 升级说明
+
+- Docker 部署请在宿主机部署目录执行：`./update.sh --upgrade --tag v0.3.41`。`update.sh` 会自动在 `.env` 中生成 `ARTEX_PG_APP_PASSWORD`。
+- **非 git 部署**须先用 v0.3.41 的 `docker-compose.yml`、`update.sh`、`scripts/deploy-lib.sh` 覆盖本地文件，再执行上面的升级命令；只更新镜像而沿用旧 compose 时上述部署层防护不会生效。
+- 首次启动会把 `./data` 的属主改为 `ARTEX_RUN_AS`（宿主机上通常对应 uid 1000 的用户）。
+- 曾运行过不受信任任务的部署，升级后建议轮换 `.env` 中的 `POSTGRES_PASSWORD`、`ARTEX_DOCKER_PROXY_TOKEN`、`ARTEX_GATEWAY_TOKEN`，并删除 `data/jwt.key` 让其重新生成（所有登录会话会失效）。
+
+## [0.3.40] - 2026-12-15
+
+### 问题修复
+
+- **导出证据 ZIP 缺少任务截图（#279，PR #280）**：导出器解析报告中的 `findings/screenshots/...` 时，除会话目录外也在 `data/tasks/*/` 下查找，任务产生的截图不再从 ZIP 中丢失。
+- **Markdown ZIP 中文文件名乱码（#234、#226，PR #211）**：漏洞报告文件名按 UTF-8 字符边界截断，不再切断多字节字符导致 zip 丢失 UTF-8 标志、解压后整串乱码。
+- **源码安装 `cp: server/webui/dist: No such file or directory`（#142、#117，PR #219）**：`install.sh` 复制前端产物前先创建目录。
+- **Docker 25+ 上沙箱无法启动（#283，PR #267）**：内置 Docker 客户端默认使用 Engine API 1.44（Docker 25 起拒绝 1.43），并可通过 `ARTEX_DOCKER_API_VERSION` 覆盖。
+- **任务 / agent 行为修复**：worker 系统提示告知本轮墙钟预算（PR #268）；目标拆解的质量规则改为代码内置、不随提示词编辑丢失（PR #266）；记录意图耗尽的原因（步数 / 墙钟 / 收尾打断）并展示给规划者（PR #261）；拒绝把总目标或任务描述原样作为子目标（PR #259）；`set_goals` 不再重复写入同一目标（PR #249）；种子意图改为描述第一步侦察而非整个目标（PR #258）；写报告时兼容传入漏洞行 ID 并在都不匹配时报错（PR #256）；本地模式下 `wget` 信任抓包代理 CA（PR #255）。
+- **工具进程清理（PR #248）**：取消 / 超时时一并清理调用 `setsid` 脱离进程组的子孙进程。
+
+### 功能优化
+
+- **仪表盘与工具历史查询降载（PR #265）**：工具历史先分页取 ID 再关联结果，计数与资产类型统计做 5 秒合并缓存，列表页在后台标签页暂停轮询；新增 `activity` 表两个部分索引。
+- **任务详情展示触发式 agent 会话（PR #254）**：supervisor / verifier / reporter 等触发式会话记录所属任务，并在任务详情的会话标签页中列出。
+- **前端构建可复现（PR #123）**：固定 `BUILD_ID`（默认取当前提交短哈希，可用 `ARTEX_BUILD_ID` 覆盖；无 `.git` 时回退 `artex`；覆盖值仅限字母、数字、点、下划线和连字符），同一提交重复构建的前端产物逐字节一致，便于与源码对账。
+
+### 升级说明
+
+- Docker 部署请在宿主机部署目录（含 `update.sh` 与 `docker-compose.yml`）执行：
+  - `./update.sh --upgrade --tag v0.3.40`（若需代理可按页面生成命令在前面加上代理环境变量）
+- 首次启动会在 `activity` 表上创建两个索引，历史数据量大时启动会多花一些时间。
+- 宿主机 Docker 早于 25（Engine API 低于 1.44）时，请在 `.env` 设置 `ARTEX_DOCKER_API_VERSION=1.43`。
+
+## [0.3.39] - 2026-12-09
+
+### 功能优化
+
+- **「版本与更新」宿主机升级命令显式带上最新正式版 `--tag`**：Docker 部署下生成的宿主机升级命令不再在 `ARTEX_TAG` 为空或 `latest` 时省略目标版本，而是统一使用程序已从 GitHub 查询到的最新正式版（规范化为 `v` 前缀，不复用 `.env` 中的旧标签、不写死版本号），生成 `./update.sh --upgrade --tag vX.Y.Z`（配置更新代理时自动拼入 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` 环境变量并支持一键复制）。尚未查到最新正式版本号时不编造版本号、暂不显示可复制升级命令，待查询完成后显示；继续保持只生成固定升级命令、不开放网页执行宿主机任意命令的安全边界，并补充对应前端单元测试。
+
+### 升级说明
+
+- Docker 部署请在宿主机部署目录（含 `update.sh` 与 `docker-compose.yml`）执行：
+  - `./update.sh --upgrade --tag v0.3.39`（若需代理可按页面生成命令在前面加上代理环境变量）
+
+## [0.3.38] - 2026-12-08
+
+### 功能优化
+
+- **Docker 升级按远端清单摘要跳过未变更镜像拉取**：`scripts/deploy-lib.sh` 在执行 `./update.sh --upgrade` 时先比对每个部署镜像（`artex`、`artex-gateway`、`postgres` 与 `ARTEX_SANDBOX_IMAGE` 沙箱镜像）的远端清单摘要与本机镜像摘要；摘要一致时跳过该镜像拉取，仅在摘要变化、本机缺失或无法查验时执行 `docker pull`。仅改动 `docker-compose.yml`、`update.sh`、`scripts/deploy-lib.sh`、防火墙脚本或 `.env` 模板时不再重复下载未变镜像，同时仍按新配置重建需要更新的容器；保留 `--skip-pull` 参数并补齐 `scripts/deploy_test.sh` 回归测试。
+- **「版本与更新」页面 Docker 宿主机升级引导与代理集成**：Docker 部署下将「宿主机部署目录执行完整升级命令」提升为主操作（明确提示在宿主机部署目录执行、勿进入运行中容器内执行），按 `.env` 传入的 `ARTEX_TAG` 自动生成 `./update.sh --upgrade` 或带 `--tag` 的升级命令（对写死版本号给出停滞提醒）；同区域直接沿用并可编辑更新代理，实时生成带代理环境变量且支持一键复制的固定升级命令（不开放任意宿主机 Shell 执行通道）；原仅替换主程序的按钮保留并降为次要操作，继续保留其不更新代理、网关和沙箱镜像的说明。
+
+### 升级说明
+
+- 本版本起，Docker 部署请在宿主机部署目录（含 `update.sh` 与 `docker-compose.yml`）执行完整升级：
+  - `.env` 中 `ARTEX_TAG` 为 `latest` 或留空时：`./update.sh --upgrade`
+  - `.env` 中 `ARTEX_TAG` 写死具体版本号时：`./update.sh --upgrade --tag v0.3.38`
+
+## [0.3.37] - 2026-12-08
+
+### 问题修复
+
+- **HTTP Basic Auth 与网关策略同步 / 升级健康检查兼容（#244）**：将已具备独立令牌认证的 `/api/internal/*` 内部接口从外层 HTTP Basic Auth 门禁中放行（先做路径清洗以防穿越绕过），同时保持全站其余路由的 Basic Auth 门禁不变，修复开启 Basic Auth 后 `artex-gateway` 策略同步持续 401 的问题；`scripts/deploy-lib.sh` 的 `wait_for_health` 将 `/api/health` 返回 HTTP 401 识别为服务已就绪（继续拒绝 403/5xx/超时），避免开启 Basic Auth 后执行 `update.sh` 触发 60 秒误回滚。
+- **升级后 `docker-socket-proxy` DNS 解析与内部网络自愈（#242）**：在 `docker-compose.yml` 中为 `docker-socket-proxy` 显式声明 `artex-internal` 别名与带令牌校验的 `/_ping` 健康检查，并让 `artex` 在 `docker-socket-proxy` 就绪后再启动（保持现有认证与沙箱限制不放宽）；`scripts/deploy-lib.sh` 自动检测旧版固定标签与 `artex-internal` / 代理容器网络漂移，升级后从 `artex` 容器内实测 `docker-socket-proxy:2375/_ping` 连通性，异常时自动重建修复并清理遗留孤儿网络；主服务启动时增加沙箱对账短暂重试。
+- **任务级临时目录与本地运行现场隔离（#239）**：为每个任务/对话创建独立私有 `.tmp` 目录，向 Bash、后台命令、自定义脚本工具及 stdio MCP 传递去重后的 `TMPDIR` / `TEMP` / `TMP` / `ARTEX_TMPDIR`；本地模式下内置文件工具（Read/Write/Edit/MultiEdit/LS/Glob/Grep）严格限制在任务/会话根目录内并拦截符号链接逃逸；Docker 沙箱容器显式设置 `TMPDIR` / `TEMP` / `TMP=/tmp`，确保任务 A 无法读到任务 B 的临时文件。
+- **任务列表及全表列表接口服务端分页（#237）**：`GET /api/tasks` 支持服务端搜索、状态/分类筛选、排序与分页（按页作用域聚合指标，未传分页参数的旧调用默认返回首页并保持兼容结构，不会变成空列表）；同步为 `GET /api/conversations`、`GET /api/schedules` 与 `GET /api/companies`（保留旧调用裸数组兼容）补齐服务端分页，并在任务、仪表盘、定时任务、对话、企业资产与漏洞对话前端接入分页拉取。
+
+### 升级说明
+
+- 涉及 `docker-compose.yml` 与 `scripts/deploy-lib.sh` 变更的 Docker 沙箱部署，建议在宿主机部署目录执行：
+  - **git clone 部署**：`git pull --ff-only && ./update.sh --upgrade --tag v0.3.37 --skip-git-pull`
+  - **非 git 部署**：同步 `v0.3.37` 的 `docker-compose.yml`、`update.sh`、`scripts/deploy-lib.sh`、`scripts/artex-sandbox-firewall.sh` 后执行 `./update.sh --upgrade --tag v0.3.37 --skip-git-pull`
+
 ## [0.3.36] - 2026-12-07
 
 ### 安全加固

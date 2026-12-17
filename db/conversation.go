@@ -2,6 +2,8 @@ package db
 
 import (
 	"database/sql"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -58,6 +60,7 @@ type Conversation struct {
 	PinnedAt       *time.Time `json:"pinned_at,omitempty"`
 	SandboxScope   string     `json:"sandbox_scope"`
 	SandboxOwnerID string     `json:"sandbox_owner_id"`
+	TaskID         int64      `json:"task_id"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
@@ -68,15 +71,21 @@ type ConversationPatch struct {
 	Pinned *bool
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, sandbox_scope, sandbox_owner_id`
+const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, sandbox_scope, sandbox_owner_id, task_id`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.SandboxScope, &c.SandboxOwnerID)
+	// task_id is NULL for chat threads and for any conversation created before the
+	// column existed.
+	var taskID sql.NullInt64
+	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.SandboxScope, &c.SandboxOwnerID, &taskID)
 	if pinnedAt.Valid {
 		c.Pinned = true
 		c.PinnedAt = &pinnedAt.Time
+	}
+	if taskID.Valid {
+		c.TaskID = taskID.Int64
 	}
 	return c, err
 }
@@ -157,6 +166,66 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DES
 		out = append(out, &c)
 	}
 	return out, rows.Err()
+}
+
+// ListConversationsPage returns a paginated slice of conversations and the total
+// matching count, ordered identically to ListConversations (pinned first, then
+// most recently updated).
+func (d *DB) ListConversationsPage(query, agentKey string, limit, offset int) ([]*Conversation, int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := strings.TrimSpace(query)
+	agent := strings.TrimSpace(agentKey)
+	var conds []string
+	var args []any
+	if agent != "" {
+		args = append(args, agent)
+		conds = append(conds, "agent_key = $"+strconv.Itoa(len(args)))
+	}
+	if q != "" {
+		pat := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+		args = append(args, pat, q)
+		pIdx := strconv.Itoa(len(args) - 1)
+		qIdx := strconv.Itoa(len(args))
+		conds = append(conds, "(title ILIKE $"+pIdx+` ESCAPE '\' OR agent_key ILIKE $`+pIdx+` ESCAPE '\' OR id::text = $`+qIdx+")")
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM conversations`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	out := []*Conversation{}
+	if offset >= total {
+		return out, total, nil
+	}
+	pageArgs := append(append([]any(nil), args...), limit, offset)
+	limitIdx := strconv.Itoa(len(args) + 1)
+	offsetIdx := strconv.Itoa(len(args) + 2)
+	rows, err := d.Query(`SELECT `+convCols+` FROM conversations`+where+`
+ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DESC, id DESC
+LIMIT $`+limitIdx+` OFFSET $`+offsetIdx, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		c, err := scanConv(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, &c)
+	}
+	return out, total, rows.Err()
 }
 
 // GetConversation returns one thread (nil, nil if absent).
@@ -375,4 +444,30 @@ func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
 		return "", nil
 	}
 	return s.String, err
+}
+
+// SetConversationTask records which task a triggered conversation belongs to, so
+// the panel can list the supervisor, verifier and reporter runs of one task
+// instead of showing them only in the global chat list.
+func (d *DB) SetConversationTask(id, taskID int64) error {
+	_, err := d.Exec(`UPDATE conversations SET task_id=$2 WHERE id=$1`, id, taskID)
+	return err
+}
+
+// ListConversationsByTask returns the conversations bound to one task, newest first.
+func (d *DB) ListConversationsByTask(taskID int64) ([]*Conversation, error) {
+	rows, err := d.Query(`SELECT `+convCols+` FROM conversations WHERE task_id=$1 ORDER BY id DESC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*Conversation{}
+	for rows.Next() {
+		c, err := scanConv(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, &c)
+	}
+	return out, rows.Err()
 }

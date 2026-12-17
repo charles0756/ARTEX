@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/internal/netguard"
 	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 )
@@ -75,10 +76,20 @@ func (s *Server) initSandbox() {
 			}
 		}
 	}
-	rctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	if err := mgr.ReconcileOnStartup(rctx, validTasks, validSessions); err != nil {
-		log.Printf("[sandbox] startup reconcile warning: %v", err)
+	var recErr error
+	for attempt := 1; attempt <= 5; attempt++ {
+		rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		recErr = mgr.ReconcileOnStartup(rctx, validTasks, validSessions)
+		cancel()
+		if recErr == nil {
+			break
+		}
+		if attempt < 5 {
+			time.Sleep(time.Second)
+		}
+	}
+	if recErr != nil {
+		log.Printf("[sandbox] startup reconcile warning: %v", recErr)
 	} else {
 		log.Printf("[sandbox] mode=docker image=%s network=%s runtime=%q mem=%dMiB cpus=%.2f",
 			mgr.Config().Image, mgr.Config().Network, mgr.Config().Runtime, mgr.Config().MemoryMB, mgr.Config().CPUs)
@@ -109,6 +120,9 @@ func (s *Server) initSandbox() {
 			BlockedCIDRs: blockedCIDRs,
 			InfraIPs:     infraIPs,
 		})
+		// Same policy for requests the control plane dials directly for an agent
+		// (WebFetch without/after the proxy, custom HTTP tools without a proxy).
+		netguard.SetCheck(s.m.traffic.CheckDestination)
 		s.m.traffic.SetSourceResolver(func(srcIP string) (traffic.SourceIdentity, bool) {
 			id, ok := mgr.ResolveContainerByIP(srcIP)
 			if !ok {
@@ -395,6 +409,7 @@ func (s *Server) pruneSandboxContainers(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, 200, map[string]any{"removed": removed})
 }
+
 // GET /api/sandbox/containers/{scope}/{id}
 func (s *Server) getSandboxContainer(w http.ResponseWriter, r *http.Request) {
 	target := sandbox.Target{Scope: sandbox.Scope(r.PathValue("scope")), OwnerID: r.PathValue("id")}

@@ -8,6 +8,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
@@ -136,6 +137,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	displayWorkDir := mainDir
 	displayDataDir := m.workDir
+	tmpDir := ""
 	sbMgr := sandbox.Default()
 	sandboxActive := sbMgr != nil && sbMgr.Enabled() && taskID > 0
 	if sandboxActive {
@@ -147,8 +149,11 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		base = wrapSandboxFileTools(base, hostRoot, "")
 		displayWorkDir = sandbox.ContainerWorkDir
 		displayDataDir = sandbox.ContainerWorkDir
+	} else {
+		tmpDir = ensureTmpDir(mainDir)
+		base = wrapLocalFileTools(base, mainDir, "")
 	}
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: mainDir})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: mainDir, TmpDir: tmpDir})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	system, boundary := deferredSystem(mainAgentSystem(goal, displayDataDir, displayWorkDir), def)
@@ -171,6 +176,8 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		} else {
 			bashEnv = sbMgr.ProxyEnv(proxyAddr != "")
 		}
+	} else if tmpDir != "" {
+		bashEnv = append(bashEnv, toolguard.TempEnvForDir(tmpDir)...)
 	}
 	opts := agentcore.Options{
 		Provider:        m.prov,
@@ -178,6 +185,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DynamicBoundary: boundary,
 		Tools:           append(tools, deepSeekTools(m.webSearch)...),
 		DeferredTools:   def.Deferred,
+		DisallowedTools: sandboxDisallowedTools(),
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
